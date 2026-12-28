@@ -218,7 +218,8 @@ def _取值认数字(灰, white):
         if not (数块[0][0] < 小数x < 数块[-1][0] + 数块[-1][2]):
             return "", 0.0
         点y = 点块[0][1] + 点块[0][3] / 2.0
-        if abs(点y - sum(中心y) / len(中心y)) > 9:
+        #★2026-12-29：点垂直容差随字号缩放 —— E 技能框数字高 ~20px（阈值 9）；Q 图标数字高 ~27px、点在基线更低（"9.4" 点差 10.5px）原来被挡
+        if abs(点y - sum(中心y) / len(中心y)) > max(9.0, 0.46 * (sum(高) / len(高))):
             return "", 0.0
 
     #★校验②之二（2026-11-06 加）：【必须有点】—— 真实冷却数字永远是 "X.Y" 带小数点。
@@ -356,6 +357,69 @@ def load_templates():
                 [cv2.cvtColor(彩, cv2.COLOR_BGR2GRAY), None, 彩])
             n += 1
     return n
+
+
+def 加载队伍模板():
+    """载入 输出/模板/队伍/*.png（右侧队伍栏 4 号位名字文字模板）。
+    文件名含 薇斯纳 → 1（薇斯纳队）；含 安娜/女皇/冰神 → 0（女皇队）。"""
+    d = os.path.join(TEMPLATE_DIR, "队伍") if TEMPLATE_DIR else ""
+    if not d or not os.path.isdir(d):
+        return 0
+    _队伍模板.clear()
+    for fn in sorted(os.listdir(d)):
+        if not fn.lower().endswith(".png"):
+            continue
+        名 = os.path.splitext(fn)[0]
+        if "薇斯纳" in 名:
+            值 = 1
+        elif ("安娜" in 名) or ("女皇" in 名) or ("冰神" in 名):
+            值 = 0
+        else:
+            continue
+        彩 = cv2.imdecode(np.fromfile(os.path.join(d, fn), np.uint8), cv2.IMREAD_COLOR)
+        if 彩 is None or not 彩.size:
+            continue
+        _队伍模板.append((名, 值, np.ascontiguousarray(cv2.cvtColor(彩, cv2.COLOR_BGR2GRAY).astype(np.float32))))
+    return len(_队伍模板)
+
+
+def 认队伍(frame, tx1, ty1):
+    """AUTO 里调用：在抓好的大图 frame（左上角 tx1,ty1）里裁 4 号位名字区，跟名字模板比 ZNCC。
+    返回 1=薇斯纳队 / 0=女皇队 / 2=未知；连续 3 帧同结果才采纳（防单帧特效/转场）。
+    实测：同名 ~0.97~1.00，异名 ~0.35~0.38 → 阈值 0.60 很稳。"""
+    if not _队伍模板:
+        return _队伍稳["值"]
+    x1, y1, x2, y2 = 队伍名框
+    roi = frame[y1 - ty1:y2 - ty1, x1 - tx1:x2 - tx1]
+    if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
+        return _队伍稳["值"]
+    g = np.ascontiguousarray(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32))
+    best, 值 = -1.0, 2
+    for _nm, v, t in _队伍模板:
+        if g.shape[0] < t.shape[0] or g.shape[1] < t.shape[1]:
+            continue
+        sc = float(cv2.matchTemplate(g, t, cv2.TM_CCOEFF_NORMED).max())
+        if sc > best:
+            best, 值 = sc, v
+    if best < 0.60:
+        值 = 2
+    #★2026-12-28 22:37 提速（用户：换了队按侧键还按上一队打，要提前告诉 AHK）：
+    #  · 高置信(>=0.78；实测同名 0.97~1.00、异名<=0.38) → 1 帧立即采纳（原来要连续 3 帧）
+    #  · 认不出(2)绝不覆盖已经认到的队伍（转场/菜单/花屏那几帧保持上次结果，不会抖成"未知"）
+    #  · 其余(0.60~0.78) 连续 2 帧采纳
+    if (值 != 2) and (best >= 0.78):
+        _队伍稳["值"] = 值
+        _队伍稳["候选"] = 值
+        _队伍稳["次"] = 2
+        return _队伍稳["值"]
+    if 值 == _队伍稳["候选"]:
+        _队伍稳["次"] += 1
+    else:
+        _队伍稳["候选"] = 值
+        _队伍稳["次"] = 1
+    if _队伍稳["次"] >= 2 and 值 != 2:
+        _队伍稳["值"] = 值
+    return _队伍稳["值"]
 
 
 def 亮像素占比(gray):
@@ -680,6 +744,11 @@ def cool_metrics(bgr):
 牌X1, 牌X2, 牌半高 = 2474, 2518, 16   #号码牌
 技能框   = (2234, 1291, 2296, 1353)   #e 技能框（62x62：字库名 + 冷却数字）
 Q技能框  = (2349, 1219, 2501, 1371)   #Q 图标整框（152x152：PNG 模板匹配用，跟 技能框 一个玩法）
+#★2026-12-28 22:14 用户：HUD 直接认【队伍】（右侧队伍栏 4 号位的名字）告诉 AHK —— 用名字文字模板 ZNCC
+#  （跟 E 图标一样是模板匹配，不是通用 OCR；4 号位=薇斯纳 → 薇斯纳队；=安娜丝塔夏(女皇) → 女皇队）
+队伍名框   = (2212, 700, 2338, 768)   #4 号位名字 ROI（实测："薇斯纳" x2231..2312 y719..745）
+_队伍模板 = []            #[(名字, 值, 灰度模板float32)]  值：1=薇斯纳队(4号位薇斯纳) / 0=女皇队(4号位安娜丝塔夏)
+_队伍稳 = {"值": 2, "候选": 2, "次": 0}   #2=未知；连续 3 帧同结果才采纳
 
 
 #▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     掩膜（主识别色）参数：E / Q 各一套     ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
@@ -694,6 +763,10 @@ E掩色   = (234, 235, 237)     # #EDEBEA（BGR）
 E掩容差 = 48
 Q掩色   = (255, 252, 242)     # #F2FBFF（BGR）
 Q掩容差 = 34
+#★用户 2026-12-28 20:45：部分角色放 E 时 Q 图标被技能动画染浅（变淡青/淡绿，不再是纯白）→ 白掩膜为空，
+#  连浅色模板 Q__14（白掩膜占比 0%）都过不了掩膜复核。→ 严格路失败时走「形状 ZNCC + 亮饱和占比」兜底：就绪模板
+#  的亮饱和(S>80&V>180)占比实测 46.8%~93.2%（Q__14=93.2%），未充能/暗图标低 → 门 45
+Q亮饱门 = 45.0
 #★掩膜 IoU 门：认到模板后，白部形状还要对得上才算数（实测正样本 0.81~0.94、
 #  最强异名 0.26、没充能 0.00 → 门取 0.55 落在空档正中间）
 掩膜Iou门 = 0.45
@@ -868,12 +941,12 @@ def 共享内存():
         return None
 
 
-def 写共享内存(字库名, 前台位, 谐位e就绪, q状态, 前台q就绪, e秒=None, 抓ms=0.0, 判ms=0.0):
+def 写共享内存(字库名, 前台位, 谐位e就绪, q状态, 前台q就绪, e秒=None, 抓ms=0.0, 判ms=0.0, 队伍=2, 前台qcd=""):
     """把这一轮识别结果写进共享内存，供 AHK 直接读。
 
     ★★格式（AHK 的 读子进程状态() 按这个解析，两边必须同时改）★★
-        A字库名:前台位:位1e:位2e:位3e:位4e:位1秒:位2秒:位3秒:位4秒:q1:q2:q3:q4:前台q:抓ms:判ms|扫描代号:时刻
-                                                   ↑ 17 个字段（原来是 13 个）
+        A字库名:前台位:位1e:位2e:位3e:位4e:位1秒:位2秒:位3秒:位4秒:q1:q2:q3:q4:前台q:抓ms:判ms:队伍:前台qcd|扫描代号:时刻
+                                                   ↑ 17 个字段 → 18 队伍 → ★2026-12-29 第 19 个 = 前台 Q 冷却数字（"9.4" / "-"）
     ★★改动记录★★
         · 原来 13 个字段：字库名 前台位 4个e就绪 q1~q4 前台q 抓 判
         · 2026-10-14 加了【4 个 e 剩余秒数】（用户要求："只有0和1，可以传对应数字吗"）
@@ -908,13 +981,16 @@ def 写共享内存(字库名, 前台位, 谐位e就绪, q状态, 前台q就绪,
 
     if e秒 is None:
         e秒 = {}
-    行 = "A%s:%d:%d:%d:%d:%d:%s:%s:%s:%s:%d:%d:%d:%d:%d:%.1f:%.1f|%d:%d" % (
+    #★2026-12-28 22:14 第 18 个字段 = 队伍（1=薇斯纳队 0=女皇队 2=未知），由 认队伍() 模板匹配 4 号位名字得到
+    行 = "A%s:%d:%d:%d:%d:%d:%s:%s:%s:%s:%d:%d:%d:%d:%d:%.1f:%.1f:%d:%s|%d:%d" % (
         (字库名 or "-"), int(前台位 or 0),
         b(谐位e就绪.get(1)), b(谐位e就绪.get(2)), b(谐位e就绪.get(3)), b(谐位e就绪.get(4)),
         秒文本(e秒.get(1)), 秒文本(e秒.get(2)), 秒文本(e秒.get(3)), 秒文本(e秒.get(4)),
         int(q状态.get(1, 0)), int(q状态.get(2, 0)),
         int(q状态.get(3, 0)), int(q状态.get(4, 0)),
         b(前台q就绪), float(抓ms), float(判ms),
+        int(队伍),
+        秒文本(前台qcd),        # ★第 19 字段：前台 Q 冷却数字（"9.4" / "-"）
         _序号, int(time.time() * 1000) & 0x7FFFFFFF)
     数据 = 行.encode("utf-8")
     if len(数据) >= 共享内存大小:
@@ -930,6 +1006,7 @@ def 写共享内存(字库名, 前台位, 谐位e就绪, q状态, 前台q就绪,
 _字库稳定 = {"名": None, "候选": None, "次数": 0, "失配起": 0.0}
 _字库保持 = 0.10          # 认不出时最多保持上一个名字多久（秒）★0.30→0.15→0.10：提速，E 按完字库更快变 — → 确认更快
 _上次失败存图 = [0.0]
+_上次清理失败 = [0.0]     #★2026-12-28：删旧失败图被同步盘拒绝(PermissionError)后 60s 内不再试清理（原来每次 AUTO 逐个试删 ~380 个 → 卡 1.1 秒）
 
 
 def _稳定字库(原名, 分):
@@ -965,6 +1042,11 @@ def _稳定字库(原名, 分):
 
 #▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     前台 Q 图标（视觉大招）去抖      ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
 _Q稳定 = {"值": 0, "失配起": 0.0}
+#★★用户 2026-12-28 21:02：加了浅色模板后「充能刚好差一点」也会和浅色模板（Q__15）ZNCC 匹配上、亮饱占比也够 →
+#   被当成 Q 就绪 → 按 Q 放不出来白等。修：浅色兜底【只做续期，不做 0→1】：只在最近 Q浅色允许窗 内 严格路(白掩膜)曾认到过 就绪
+#   时才允许用浅色模板维持"就绪"（E 动画把就绪图标染浅的那段）；充能差一点从来没被严格路认到就绪 → 浅色匹配直接拒。
+_Q严格 = {"时刻": 0.0}
+Q浅色允许窗 = 1.2        # 秒：严格路认到就绪后的这么久内，浅色模板才允许把它续期（实测录屏：变浅 0.48s 和 0.98s 两种 → 取 1.2 覆盖；就绪严格认到后才会生效，差一点充能不受影响）
 _Q失配保持 = 0.50        # 认不到 Q 图标连续多久才翻成 0（秒）★0.30→0.50：E 收招动画压暗图标能到 ~0.4s，0.30 挡不住假0（用户 00:55 "放不出大招了"）
 # ★用户实测 00:36：放 E / 放技能时大招图标会"闪烁"（动画把 Q 图标压暗/遮住几十~两百毫秒），
 #   后端单帧认不到就报 前台q=0 → AHK 的 视觉大招 闪 0 → 被当成"Q 已放出来"（其实没放）。
@@ -1005,12 +1087,24 @@ def _存失败样本(技能, 分):
         cv2.imencode(".png", 技能)[1].tofile(fn)
         with open(os.path.join(d, "fail_log.txt"), "a", encoding="utf-8") as f:
             f.write("%s  score=%.3f\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), 分))
-        fs = sorted(x for x in os.listdir(d) if x.startswith("fail_") and x.endswith(".png"))
-        for x in fs[:-30]:
-            try:
-                os.remove(os.path.join(d, x))
-            except OSError:
-                pass
+        #★★2026-12-28 22:02 倒计时卡顿元凶：原来每次存图都 listdir + 逐个 os.remove 删掉超过 30 张的旧图，
+        #  但 D: 是同步盘 → os.remove 报 PermissionError(拒绝访问)（文件被同步客户端占着），
+        #  于是每次把 ~380 个文件逐个试删一遍（每个 ~2.7ms）→ _存失败样本 每次 ~1.1 秒！
+        #  它同步跑在 AUTO 请求里 → 每 2 秒把 HUD 卡住 1.1 秒（倒计时停一下再跳）。
+        #  → 改为：只保留最近 40 张；每次最多试删 3 个；一遇到 OSError 就 60 秒内不再试清理。
+        if now - _上次清理失败[0] > 60.0:
+            fs = sorted(x for x in os.listdir(d) if x.startswith("fail_") and x.endswith(".png"))
+            多 = len(fs) - 40
+            删 = 0
+            for x in fs[:max(0, 多)]:
+                try:
+                    os.remove(os.path.join(d, x))
+                    删 += 1
+                except OSError:
+                    _上次清理失败[0] = now     # 同步盘锁住/没权限 → 别逐个试了，60s 后再说
+                    break
+                if 删 >= 3:
+                    break
     except Exception:
         pass
 
@@ -1347,20 +1441,28 @@ def handle(line):
         位变了 = 1 if (前台 and _上次前台[0] and 前台 != _上次前台[0]) else 0
         if 位变了:
             _切位后帧数[0] = 3
+            _Q严格["时刻"] = 0.0        # ★换人：上一个角色的"严格认到就绪"不作数（浅色续期窗口清掉）
         elif _切位后帧数[0] > 0:
             _切位后帧数[0] -= 1
         ecd不可信 = 1 if _切位后帧数[0] > 0 else 0
         _上次前台[0] = 前台
 
+        _t_mid = time.perf_counter()      #★打点：抓屏+队伍UI 之后
         #② 技能区：字库名 + e冷却数字（★照实返回，不做任何清空）
         sx1, sy1, sx2, sy2 = 技能框
         技能 = np.ascontiguousarray(frame[sy1 - ty1:sy2 - ty1, sx1 - tx1:sx2 - tx1])
+        _te0 = time.perf_counter()
         name, sscore, _ = 认模板(技能, 0.75, 只看=_跳过Q模板, 掩色=E掩色, 掩容差=E掩容差, 用召回=True)
+        _te1 = time.perf_counter()
         if name is None:
             _存失败样本(技能, sscore)      #★认不出时存样本（雪地/异常场景调参用）
+        _te2 = time.perf_counter()
         name = _稳定字库(name, sscore)     #★时序保持 + 2 帧确认（防单帧误认/闪断）
+        _te3 = time.perf_counter()
         冷却, _ = 读冷却数字(技能)
+        _te4 = time.perf_counter()
 
+        _tq0 = time.perf_counter()
         #③ Q 图标整框 → 前台角色的大招能不能放
         #  ★★规则（用户定的 2026-10-31）：认到 Q 模板【且白部形状对得上】= 有，否则没有★★
         #    · 不看"成对"、不用老弧判兜底
@@ -1369,22 +1471,63 @@ def handle(line):
         qx1, qy1, qx2, qy2 = Q技能框
         大招 = np.ascontiguousarray(frame[qy1 - ty1:qy2 - ty1, qx1 - tx1:qx2 - tx1])
         q名, _, _ = 认模板(大招, 0.75, 只看=_是Q模板, 掩色=Q掩色, 掩容差=Q掩容差)
+        if q名:
+            _Q严格["时刻"] = time.perf_counter()      # 严格路认到就绪 → 记时刻（浅色兜底只许在这之后的窗口内续期）
+        if q名 is None:
+            _浅色允许 = (time.perf_counter() - _Q严格["时刻"] <= Q浅色允许窗)
+            # ★E 动画把 Q 图标染浅时（白掩膜=0、严格复核过不了）的兜底：形状 ZNCC≥0.70 + 亮饱和占比≥Q亮饱门
+            try:
+                _q2, _s2, _e2, _l2 = _扫描(大招, 0.70, 只看=_是Q模板)
+                if _q2 and _e2 is not None:
+                    _th, _tw = _e2[2].shape[:2]
+                    _qx, _qy = _l2
+                    _win = 大招[_qy:_qy + _th, _qx:_qx + _tw]
+                    if _win.shape[:2] == (_th, _tw):
+                        _hsv = cv2.cvtColor(_win, cv2.COLOR_BGR2HSV)
+                        _frac = float(((_hsv[:, :, 1] > 80) & (_hsv[:, :, 2] > 180)).mean() * 100.0)
+                        if _浅色允许 and _frac >= Q亮饱门:
+                            q名 = _q2   # ★只续期：刚被严格路认到过就绪（E 动画染浅）才认；差一点充能不会走到这
+                        # 否则：浅色模板匹配到也拒（如 Q__15 匹配"充能差一点"）
+            except Exception:
+                pass
         前台q = _稳定Q(bool(q名))     #★去抖：技能动画压暗图标造成的短促"假 0"不再输出
+        #★2026-12-29 00:15 用户：大招放出后 Q 图标会出现冷却数字（如 9.4）→ 复用 读冷却数字（同一个字库）读 Q 框
+        #  → HUD 填「q技能cd」列；SHM 给 AHK：按 Q 后看到数字 = 大招确实放出来了（不用等 视觉大招 0.5s 去抖）
+        q冷却 = ""
+        if not q名:
+            try:
+                q冷却, _ = 读冷却数字(大招)
+            except Exception:
+                q冷却 = ""
+        _tq1 = time.perf_counter()
         t2 = time.perf_counter()
         #  ★e 冷却的"就绪/数字"不在后端定：它要【防抖 + 每位次自己倒数】，
         #    那套状态机在 HUD.py 里（实测 111/111 全对）。
         #    所以这里 e 就绪先全 True，HUD.py 每轮用真实结果回填（见 SHM 命令）。
+        队伍值 = 认队伍(frame, tx1, ty1)    #★2026-12-28：4 号位名字模板匹配 → 1=薇斯纳队 0=女皇队 2=未知（复用同一帧）
         写共享内存(name or "-", 前台, {i: True for i in (1, 2, 3, 4)},
                  {i: q状态.get(i, 0) for i in (1, 2, 3, 4)}, 前台q,
                  e秒=None,                                  #★e 秒数这里没有（HUD 才算得出）
-                 抓ms=(t1 - t0) * 1000, 判ms=(t2 - t1) * 1000)   #★必须用关键字：e秒 是后加的参数，写位置会串位
+                 抓ms=(t1 - t0) * 1000, 判ms=(t2 - t1) * 1000, 队伍=队伍值, 前台qcd=q冷却)   #★必须用关键字：e秒 是后加的参数，写位置会串位
 
+        #★临时打点（倒计时卡顿排查）：AUTO 总耗时 >150ms 记一笔，分段看慢在哪
+        try:
+            _tot = (time.perf_counter() - t0) * 1000
+            if _tot > 150:
+                with open(os.path.join(OUT_DIR or ".", "_后端卡顿调试.txt"), "a", encoding="utf-8") as _f:
+                    _f.write("%.3f AUTO 总%.0fms | 抓%.0f 队伍/锁%.0f | E认%.0f 失败存图%.0f 稳字%.0f 冷却%.0f | Q%.0f\n" % (
+                        time.perf_counter(), _tot, (t1 - t0) * 1000, (_t_mid - t1) * 1000,
+                        (_te1 - _te0) * 1000, (_te2 - _te1) * 1000, (_te3 - _te2) * 1000, (_te4 - _te3) * 1000,
+                        (_tq1 - _tq0) * 1000))
+        except Exception:
+            pass
         #★字段（严格 20 个，一行一个，方便核对 —— 踩过：参数少一个 → 后面全错位）
         #   1 字库名  2 e得分  3 ecd  4 前台位
         #   5-8 q1..q4   9 前台q
         #   10-13 圆1..4  14-17 牌1..4  18 抓ms  19 判ms  20 ecd可信(0/1)
         #  ★20 个字段 → 格式串必须正好 20 个占位符
-        out("AUTO|%s|%.4f|%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.2f|%.2f|%d" % (
+        out("AUTO|%s|%.4f|%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%.2f|%.2f|%d|%d|%s" % (
+            #★2026-12-29：最后加第 22 字段 = 前台 Q 冷却数字（Q 图标上的倒计时 "9.4" / "-"）
             name or "-",             # 1 字库名
             sscore,                  # 2 e得分
             冷却 or "-",             # 3 ecd 秒
@@ -1404,7 +1547,9 @@ def handle(line):
             牌结果[3],               # 17
             (t1 - t0) * 1000,        # 18 抓ms
             (t2 - t1) * 1000,        # 19 判ms
-            ecd不可信))    # 20 ecd 可信吗（0=可信 1=刚切位不可信）
+            ecd不可信,      # 20 ecd 可信吗（0=可信 1=刚切位不可信）
+            队伍值,         # 21 队伍（★2026-12-28 新加：1=薇斯纳队 0=女皇队 2=未知；HUD 透传给 SHM）
+            (q冷却 or "-")))   # 22 前台 Q 冷却数字（★2026-12-29 新加；给 HUD q技能cd 列）
         return True
 
     if cmd == "SHM":
@@ -1436,7 +1581,11 @@ def handle(line):
         for i in range(4):
             q状态[i + 1] = int(f[11 + i]) if len(f) > 11 + i and f[11 + i].strip() else 0
         前台q = int(f[15]) if len(f) > 15 and f[15].strip() else 0
-        ok = 写共享内存(name, 前台, e就绪, q状态, 前台q, e秒=e秒)
+        队伍 = int(f[16]) if len(f) > 16 and f[16].strip() else 2    #★队伍（HUD 从 AUTO 拿到的，原样回传）
+        前台qcd = f[17].strip() if len(f) > 17 else ""                #★2026-12-29：前台 Q 冷却数字（"9.4" / "-"）
+        if 前台qcd == "-":
+            前台qcd = ""
+        ok = 写共享内存(name, 前台, e就绪, q状态, 前台q, e秒=e秒, 队伍=队伍, 前台qcd=前台qcd)
         out("SHM|%s" % ("OK" if ok else "ERR"))
         return True
 
@@ -1663,8 +1812,9 @@ def main():
             log("载入字库失败 %s: %s" % (path, e))
     n = load_templates()
     ng = load_glyphs()
-    log("peidui_server ready, libs=%s, templates=%d(%s), glyphs=%d(%s)"
-        % (list(LIBS.keys()), n, TEMPLATE_DIR, ng, 字形目录))
+    n队 = 加载队伍模板()
+    log("peidui_server ready, libs=%s, templates=%d(%s), glyphs=%d(%s), 队伍模板=%d"
+        % (list(LIBS.keys()), n, TEMPLATE_DIR, ng, 字形目录, n队))
 
     #★输入编码也必须能切（跟输出的 HUD_OUT_ENC 同一个坑）：
     #    · AHK v1 的 StdIn.WriteLine 按【系统 ANSI】发 → 必须 mbcs 解码

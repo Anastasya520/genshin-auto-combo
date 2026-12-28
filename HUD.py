@@ -26,7 +26,7 @@ import sys
 import time
 import tkinter as tk
 
-ROOT = os.path.dirname(os.path.abspath(__file__))   #★打包版：脚本所在目录（自动适配解压位置）
+ROOT = os.path.dirname(os.path.abspath(__file__))
 后端目录 = os.path.join(ROOT, "后端")
 sys.path.insert(0, os.path.join(后端目录, "库"))
 sys.path.insert(0, 后端目录)
@@ -104,9 +104,18 @@ class 后端:
 
     def 问(self, q):
         try:
+            _t0 = time.perf_counter()
             self.p.stdin.write((q + "\n").encode())
             self.p.stdin.flush()
-            return self.p.stdout.readline().decode("utf-8", "replace").strip()
+            _r = self.p.stdout.readline().decode("utf-8", "replace").strip()
+            _dt = (time.perf_counter() - _t0) * 1000
+            if _dt > 120:      #★临时打点（倒计时卡顿排查）
+                try:
+                    with open(os.path.join(ROOT, "_HUD卡顿调试.txt"), "a", encoding="utf-8") as _f:
+                        _f.write("%.3f   问[%s] %.0fms\n" % (time.perf_counter(), q.split("|")[0], _dt))
+                except Exception:
+                    pass
+            return _r
         except Exception:
             return ""
 
@@ -174,7 +183,7 @@ def 读AUTO(后端进程, 前台位=0):
     #★字段数 21 = "AUTO" 标记 + 20 个内容字段
     #  · 第 20 个（段[20]）是"ecd 可信吗"，★回退后 HUD 不再用它（后端自己会在
     #    位次刚变的那几帧把 ecd 置空，所以 HUD 不需要再判一遍）。留着不解析。
-    if len(段) >= 21 and 段[0] == "AUTO":
+    if len(段) >= 23 and 段[0] == "AUTO":      #★2026-12-28 加第 22 字段：队伍；★2026-12-29 加第 23 字段：前台 Q 冷却数字
         try:
             return {
                 "名字": 段[1] if 段[1] != "-" else "—",
@@ -187,13 +196,15 @@ def 读AUTO(后端进程, 前台位=0):
                 "牌": [int(段[14]), int(段[15]), int(段[16]), int(段[17])],
                 "抓ms": float(段[18]),
                 "判ms": float(段[19]),
+                "队伍": int(段[21] or 2),      #★1=薇斯纳队 0=女皇队 2=未知（后端按 4 号位名字模板匹配）
+                "q冷却": (段[22] if 段[22] != "-" else ""),   #★2026-12-29：Q 图标冷却数字（大招放出后 Q 图标上的倒计时 "9.4"）
             }
         except (ValueError, IndexError):
             pass
     return None
 
 
-def 写共享(后端进程, 名字, 前台, e就绪, q, 前台q, e秒=None):
+def 写共享(后端进程, 名字, 前台, e就绪, q, 前台q, e秒=None, 队伍=2, 前台qcd=""):
     """把【防抖后】的 e 就绪标记 + 实际剩余秒数回填共享内存（HUD 算 e，后端算 q）。
 
     e就绪 = {1:True/False, ...}   True = 该位次 e 技能就绪
@@ -201,6 +212,7 @@ def 写共享(后端进程, 名字, 前台, e就绪, q, 前台q, e秒=None):
             ★用户要求："只有0和1，可以传对应数字吗"
               → 除了 0/1 标记，再带上【实际剩余秒数】，面板就能显示 12.5 这种数
             ★用 显示e 里的字符串（HUD 的秒数显示）。空/"就绪" 都当没有秒数传 "-"
+    前台qcd = "9.4" 这类数字串（HUD q冷却器显示的数值；"就绪"/空 传 "-"）→ SHM 第 19 字段，AHK 判"大招已放出"
     """
     def b(v):
         return "1" if v else "0"
@@ -213,11 +225,12 @@ def 写共享(后端进程, 名字, 前台, e就绪, q, 前台q, e秒=None):
 
     if e秒 is None:
         e秒 = {}
-    return 后端进程.问("SHM|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d" % (
+    q文 = 前台qcd if (前台qcd and str(前台qcd).replace(".", "", 1).isdigit()) else "-"
+    return 后端进程.问("SHM|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%s" % (
         名字 or "-", 前台,
         b(e就绪.get(1)), b(e就绪.get(2)), b(e就绪.get(3)), b(e就绪.get(4)),
         秒(e秒.get(1)), 秒(e秒.get(2)), 秒(e秒.get(3)), 秒(e秒.get(4)),
-        q[0], q[1], q[2], q[3], 前台q))
+        q[0], q[1], q[2], q[3], 前台q, int(队伍), q文))      #★末位=队伍；再末位=前台 Q 冷却数字（★2026-12-29）
 
 
 #▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     文件信箱（AHK 攒模板用）     ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
@@ -457,7 +470,7 @@ class HUD窗口:
         self.面板.pack(fill="both", expand=True)
 
         #标题
-        tk.Label(self.面板, text="配队 HUD", bg=面板色, fg=标题色,
+        tk.Label(self.面板, text="配队 HUD  v2.0.0", bg=面板色, fg=标题色,
                  font=(字体, 14, "bold"), anchor="w").pack(
                      fill="x", padx=内边距, pady=(8, 2))
 
@@ -498,7 +511,7 @@ class HUD窗口:
 
         #结尾 3 行
         self.尾 = {}
-        for 名 in ("e技能", "q技能", "ecd"):
+        for 名 in ("e技能", "q技能", "ecd", "队伍"):   #★2026-12-28 加“队伍”行（HUD 认到的队：薇斯纳队/女皇队/未知）
             行框 = tk.Frame(self.面板, bg=面板色)
             行框.pack(fill="x", padx=内边距)
             tk.Label(行框, text=名, bg=面板色, fg=次要色, font=(字体, 字号),
@@ -585,7 +598,7 @@ class HUD窗口:
         self.root.bind_all("<B1-Motion>", 拖动中)
         self.root.bind_all("<ButtonRelease-1>", 松开)
 
-    def 更新(self, 状态, e剩=None):
+    def 更新(self, 状态, e剩=None, q剩=None):
         """更新 4 行数据。
 
         ★e技能cd 那一列：技能框只显示【前台角色】的 e 技能，
@@ -594,9 +607,12 @@ class HUD窗口:
           切走也继续倒数，到 0 显示"就绪"。
 
         e剩 = {位次: 显示文字}，比如 {1:"—", 2:"就绪", 3:"8.4", 4:"—"}
+        q剩 = 同上，给「q技能cd」列（★2026-12-29：Q 图标冷却数字 OCR + 每位独立倒数，跟 e技能cd 同一套）
         """
         if e剩 is None:
             e剩 = {}
+        if q剩 is None:
+            q剩 = {}
         for 位, (态标, e标, q标, 底) in self.行.items():
             文字, 色 = 状态[位]
             if 态标.cget("text") != 文字 or 态标.cget("fg") != 色:
@@ -607,6 +623,12 @@ class HUD窗口:
                 e标.config(text=显示, fg=色e)
             elif e标.cget("fg") != 色e:
                 e标.config(fg=色e)
+            显示q = q剩.get(位, "")
+            色q = 就绪色 if 显示q == "就绪" else (正文色 if 显示q else 次要色)
+            if q标.cget("text") != 显示q:
+                q标.config(text=显示q, fg=色q)
+            elif q标.cget("fg") != 色q:
+                q标.config(fg=色q)
 
     def 更新尾(self, 值表):
         """更新结尾 3 行（e技能 / q技能 / ecd）"""
@@ -735,6 +757,7 @@ def main():
         容差秒 = 0.8
         锁定时长 = 0.4
         跳值阈值 = 1.5
+        免校正秒 = 0.45   #★2026-12-28 21:49：每 0.4s 采纳一次 OCR 数字时，若与推算剩余差≤0.45s 就不重设"结束时刻"——否则每锁定期满把结束时刻往后推(OCR 只有 0.1 精度+抓屏滞后) → 倒计时走一段停一下/回跳
         __slots__ = ("结束", "原始", "上次原始", "相同数", "上次位",
                      "稳定值", "锁到")
 
@@ -836,7 +859,14 @@ def main():
                     self.相同数 = 0       #★明显是垃圾值 → 计数清零，重新攒
                     self.稳定值 = None
                     return False
-            self.结束 = 现在 + 秒
+            新结束 = 现在 + 秒
+            if self.结束 is not None and abs(新结束 - self.结束) <= self.免校正秒:
+                #★小幅偏差（OCR 0.1 精度 + 抓屏时刻滞后）→ 只续锁、不重置结束时刻（结束时刻靠 perf_counter 准着走）
+                self.原始 = 原始文字
+                self.稳定值 = 原始文字
+                self.锁到 = 现在 + self.锁定时长
+                return True
+            self.结束 = 新结束
             self.原始 = 原始文字
             self.稳定值 = 原始文字
             self.锁到 = 现在 + self.锁定时长    #★采纳后锁定
@@ -856,6 +886,8 @@ def main():
             return "%.1f" % 剩
 
     冷却器 = {i: _E冷却() for i in (1, 2, 3, 4)}
+    #★2026-12-29：Q 技能冷却数字（Q 图标上的倒计时 "9.4"）—— 跟 e 同一套每位跟踪器，填「q技能cd」列
+    q冷却器 = {i: _E冷却() for i in (1, 2, 3, 4)}
     刚切位 = [False]      #★本轮是否有位次切换（切换那次读到的 ecd 不可信）
     #★注意：_E冷却.读() 只会把 刚切位[0] 置 True、不会置回 False，
     #  所以每轮开始要清一次（基线的调用方就是这么做的，见下）
@@ -881,7 +913,7 @@ def main():
         if 尾[0] is None:
             #★第一次还没读到 → 显示占位，别崩（后端没起来时也会走到这）
             if 窗口:
-                窗口.更新尾({"e技能": "—", "q技能": "?", "ecd": ""})
+                窗口.更新尾({"e技能": "—", "q技能": "?", "ecd": "", "队伍": "未知"})
             耗时累计.append((time.perf_counter() - t0) * 1000)
             return
         A = 尾[0]
@@ -916,13 +948,15 @@ def main():
             灰位 = [i + 1 for i in range(4) if not A["牌"][i]]
             if len(灰位) == 1:
                 冷却器[灰位[0]].读(灰位[0], A["e冷却"])
+                q冷却器[灰位[0]].读(灰位[0], A.get("q冷却", ""))     #★2026-12-29：Q 冷却数字（前台 Q 图标）
 
         #★先过一次稳定性过滤再显示
         稳定后 = 稳定.喂(原始)
         #★e技能cd 列：每一位由自己的跟踪器给出（各自倒数 + 防抖 + 切走不丢）
         显示e = {i: 冷却器[i].显示() for i in (1, 2, 3, 4)}
+        显示q = {i: q冷却器[i].显示() for i in (1, 2, 3, 4)}     #★2026-12-29：每位 Q 技能cd（倒数/就绪）
         if 窗口:
-            窗口.更新(稳定后, 显示e)
+            窗口.更新(稳定后, 显示e, 显示q)
         #★底部 ecd 行 = 【当前 OCR 到的原始值】（不是推算的倒数）
         #  只显示"当场读到的那一个数"，方便核对 OCR 准不准。
         #  ★前台位切换时留空：那次读数可能是上一位的旧数字，别显示出来误导。
@@ -931,6 +965,7 @@ def main():
                 "e技能": A["名字"],
                 "q技能": A.get("q状态显示", "?"),
                 "ecd": A["e冷却"] if not 刚切位[0] else "",
+                "队伍": {1: "薇斯纳队", 0: "女皇队"}.get(A.get("队伍", 2), "未知"),   #★HUD 认到的队伍（4 号位名字模板）
             })
 
         #★★把【防抖后】的 e 就绪回填共享内存（AHK 靠这个判"该位的 e 好了没"）★★
@@ -940,7 +975,9 @@ def main():
             写共享(后端进程, A["名字"], A["前台"],
                   {i: (显示e[i] == "就绪") for i in (1, 2, 3, 4)},
                   A["q"], A["前台q"],
-                  {i: 显示e[i] for i in (1, 2, 3, 4)})   #★再把实际秒数带上（用户要求）
+                  {i: 显示e[i] for i in (1, 2, 3, 4)},   #★再把实际秒数带上（用户要求）
+                  队伍=A.get("队伍", 2),                  #★2026-12-28：队伍透传给 SHM（AHK 读）
+                  前台qcd=(显示q.get(A["前台"], "") if 显示q.get(A["前台"], "") not in ("就绪", "") else ""))   #★2026-12-29：前台 Q 冷却数字（"9.4"/空）→ AHK 判大招已放
 
         #★顺手处理 AHK 的文件信箱（攒模板用）
         看信箱(后端进程)
@@ -950,7 +987,14 @@ def main():
         if 上次原始[0] is not None and 键 != 上次原始[0]:
             闪烁计数[0] += 1
         上次原始[0] = 键
-        耗时累计.append((time.perf_counter() - t0) * 1000)
+        _总 = (time.perf_counter() - t0) * 1000
+        耗时累计.append(_总)
+        if _总 > 250:      #★临时打点：一轮超过 250ms 记一笔
+            try:
+                with open(os.path.join(ROOT, "_HUD卡顿调试.txt"), "a", encoding="utf-8") as _f:
+                    _f.write("%.3f   一轮 %.0fms (第%d轮)\n" % (time.perf_counter(), _总, 计数[0]))
+            except Exception:
+                pass
         if args.stats:
             now = time.perf_counter()
             if now - 上次报时[0] >= 2.0:
